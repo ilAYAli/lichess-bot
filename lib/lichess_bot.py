@@ -799,6 +799,7 @@ def play_game(li: lichess.Lichess,
                 preserve_existing_game_log(game_log_path)
                 os.makedirs(os.path.dirname(game_log_path), exist_ok=True)
                 engine.configure({"logfile": game_log_path}, game)
+                notify_eval_log(game_log_path, game, config)
             engine.get_opponent_info(game)
             logger.debug(f"The engine for game {game_id} has pid={engine.get_pid()}")
             conversation = Conversation(game, engine, li, __version__, challenge_queue)
@@ -935,7 +936,9 @@ def play_game(li: lichess.Lichess,
                     maybe_notify_game(game, pgn_record)
                 except Exception:
                     pass
-        move_game_log_to_result_directory(game_log_path, game)
+        final_game_log_path = move_game_log_to_result_directory(game_log_path, game)
+        if final_game_log_path:
+            notify_eval_log(final_game_log_path, game, config, phase="finished")
         final_queue_entries(control_queue, correspondence_queue, game, is_correspondence, pgn_record, pgn_queue)
         delete_takeback_record(game)
 
@@ -1357,6 +1360,33 @@ def get_game_log_path(config: Configuration, game: model.Game) -> str | None:
                                    is_game_over(game), force_single=True)
     log_name = f"{os.path.splitext(os.path.basename(game_path))[0]}.log"
     return os.path.join(config.pgn_directory, active_game_log_directory, log_name)
+
+
+def notify_eval_log(game_log_path: str | None, game: model.Game, config: Configuration,
+                    *, phase: str = "active") -> None:
+    """Tell the optional eval-bar add-on which game's engine logfile to follow.
+
+    Runs only at game start and end, never during search. The add-on lives in the
+    launcher repository, which bot.py puts on PYTHONPATH; without it this is a no-op.
+    """
+    if os.environ.get("ENYO_EVAL_NOTIFY", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    if not game_log_path:
+        return
+    try:
+        from addons.eval_bar.eval_bar import publish_active_log
+    except ImportError:
+        return
+    try:
+        publish_active_log(
+            game_log_path,
+            engine=str(getattr(config.engine, "name", "")),
+            bot_id=os.environ.get("ENYO_EVAL_BOT_ID", os.path.basename(os.getcwd())),
+            game_id=game.id,
+            phase=phase,
+        )
+    except Exception:
+        logger.debug("Could not publish active eval logfile", exc_info=True)
 
 
 def game_log_fragment_path(game_log_path: str) -> str:
