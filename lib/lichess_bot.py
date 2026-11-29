@@ -40,7 +40,7 @@ from http.client import RemoteDisconnected
 from queue import Empty
 from multiprocessing.pool import Pool
 from collections import Counter
-from typing import TypedDict, cast, TypeAlias, NotRequired
+from typing import Any, TypedDict, cast, TypeAlias, NotRequired
 from types import FrameType
 MULTIPROCESSING_LIST_TYPE: TypeAlias = MutableSequence[model.Challenge]
 POOL_TYPE: TypeAlias = Pool
@@ -72,12 +72,17 @@ class VersioningType(TypedDict):
 logger = logging.getLogger(__name__)
 
 try:
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from notify_mac import maybe_notify_game, maybe_notify_game_start
-except Exception:
-    maybe_notify_game = None
-    maybe_notify_game_start = None
+    # Launcher add-ons (notifications, eval bar, ...); bot.py puts them on PYTHONPATH.
+    import addons as launcher_addons
+except ImportError:
+    launcher_addons = None
+
+
+def addon_hook(name: str, *, background: bool = False, **kwargs: Any) -> None:
+    """Run a launcher add-on hook; add-on errors are logged and never affect play."""
+    if launcher_addons is not None:
+        launcher_addons.dispatch(name, background=background, **kwargs)
+
 
 with open(os.path.join(os.path.dirname(__file__), "versioning.yml")) as version_file:
     versioning_info: VersioningType = yaml.safe_load(version_file)
@@ -451,8 +456,7 @@ def lichess_bot_main(li: lichess.Lichess,
                     one_game_stopping = True
             elif event["type"] == "gameStart":
                 matchmaker.accepted_challenge(event, active_games)
-                if maybe_notify_game_start:
-                    maybe_notify_game_start(event)
+                addon_hook("game_start", background=True, event=event)
                 start_game(event,
                            pool,
                            play_game_args,
@@ -799,7 +803,7 @@ def play_game(li: lichess.Lichess,
                 preserve_existing_game_log(game_log_path)
                 os.makedirs(os.path.dirname(game_log_path), exist_ok=True)
                 engine.configure({"logfile": game_log_path}, game)
-                notify_eval_log(game_log_path, game, config)
+                addon_hook("game_log_opened", path=game_log_path, game=game, config=config)
             engine.get_opponent_info(game)
             logger.debug(f"The engine for game {game_id} has pid={engine.get_pid()}")
             conversation = Conversation(game, engine, li, __version__, challenge_queue)
@@ -931,14 +935,11 @@ def play_game(li: lichess.Lichess,
                     conversation.check_bio_fallback()
 
             pgn_record = game_record_for_outputs(li, config, game, board, engine)
-            if is_game_over(game) and maybe_notify_game:
-                try:
-                    maybe_notify_game(game, pgn_record)
-                except Exception:
-                    pass
+            if is_game_over(game):
+                addon_hook("game_finished", game=game, pgn=pgn_record)
         final_game_log_path = move_game_log_to_result_directory(game_log_path, game)
         if final_game_log_path:
-            notify_eval_log(final_game_log_path, game, config, phase="finished")
+            addon_hook("game_log_closed", path=final_game_log_path, game=game, config=config)
         final_queue_entries(control_queue, correspondence_queue, game, is_correspondence, pgn_record, pgn_queue)
         delete_takeback_record(game)
 
@@ -1360,33 +1361,6 @@ def get_game_log_path(config: Configuration, game: model.Game) -> str | None:
                                    is_game_over(game), force_single=True)
     log_name = f"{os.path.splitext(os.path.basename(game_path))[0]}.log"
     return os.path.join(config.pgn_directory, active_game_log_directory, log_name)
-
-
-def notify_eval_log(game_log_path: str | None, game: model.Game, config: Configuration,
-                    *, phase: str = "active") -> None:
-    """Tell the optional eval-bar add-on which game's engine logfile to follow.
-
-    Runs only at game start and end, never during search. The add-on lives in the
-    launcher repository, which bot.py puts on PYTHONPATH; without it this is a no-op.
-    """
-    if os.environ.get("ENYO_EVAL_NOTIFY", "1").strip().lower() in {"0", "false", "no", "off"}:
-        return
-    if not game_log_path:
-        return
-    try:
-        from addons.eval_bar.eval_bar import publish_active_log
-    except ImportError:
-        return
-    try:
-        publish_active_log(
-            game_log_path,
-            engine=str(getattr(config.engine, "name", "")),
-            bot_id=os.environ.get("ENYO_EVAL_BOT_ID", os.path.basename(os.getcwd())),
-            game_id=game.id,
-            phase=phase,
-        )
-    except Exception:
-        logger.debug("Could not publish active eval logfile", exc_info=True)
 
 
 def game_log_fragment_path(game_log_path: str) -> str:
