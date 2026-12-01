@@ -11,6 +11,11 @@ from lib.lichess_types import GameEventType
 from collections.abc import Sequence
 from lib.timer import Timer, seconds
 from typing import TypeAlias
+
+try:
+    import addons as launcher_addons
+except ImportError:
+    launcher_addons = None
 MULTIPROCESSING_LIST_TYPE: TypeAlias = Sequence[model.Challenge]
 
 logger = logging.getLogger(__name__)
@@ -74,6 +79,9 @@ class Conversation:
         """
         self.messages.append(line)
         logger.info(f"*** {self.game.url()} [{line.room}] {line.username}: {line.text}")
+        if (launcher_addons is not None
+                and launcher_addons.dispatch_until_handled("conversation_chat_line", conversation=self, line=line)):
+            return
         if self.is_opponent_name_reply(line):
             self.opponent_engine_type = self.opponent_engine_type_from_line(line)
             logger.info(f"Opponent {line.username} reports engine: {self.opponent_engine_type}")
@@ -143,6 +151,12 @@ class Conversation:
         self.no_engine_report_greeting = no_engine_report
         self.stockfish_bio_greeting = stockfish_bio
 
+        if (launcher_addons is not None
+                and launcher_addons.dispatch_until_handled(
+                    "conversation_start", conversation=self, player=player, spectator=spectator,
+                    build_greeting=build_greeting, genuine_engine=genuine_engine, announce=announce)):
+            return
+
         if not announce:
             return
         if not self.game.opponent.is_bot:
@@ -165,6 +179,9 @@ class Conversation:
 
     def check_bio_fallback(self) -> None:
         """After the reply window, check the public bio without blocking game updates."""
+        if (launcher_addons is not None
+                and launcher_addons.dispatch_until_handled("conversation_tick", conversation=self)):
+            return
         if self.opponent_engine_type or self.engine_follow_up_sent:
             return
         if self.bio_wait is not None and self.bio_wait.is_expired():
@@ -184,6 +201,7 @@ class Conversation:
             elif self.no_engine_report_greeting:
                 self.send_engine_follow_up(self.no_engine_report_greeting,
                                            self.no_engine_report_greeting, "")
+
 
     def lookup_stockfish_bio(self, result: Future[str]) -> None:
         """Return "Stockfish" (with version, if given) when the public bio mentions Stockfish."""
