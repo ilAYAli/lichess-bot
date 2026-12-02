@@ -183,7 +183,7 @@ class EngineWrapper:
                   is_correspondence: bool,
                   correspondence_move_time: datetime.timedelta,
                   engine_cfg: Configuration,
-                  min_time: datetime.timedelta) -> None:
+                  min_time: datetime.timedelta) -> chess.engine.PlayResult | None:
         """
         Play a move.
 
@@ -238,7 +238,7 @@ class EngineWrapper:
                 logger.error(error)
                 game_ender = li.abort if game.is_abortable() else li.resign
                 game_ender(game.id)
-                return
+                return None
 
         # Heed min_time
         elapsed = setup_timer.time_since_reset()
@@ -251,6 +251,7 @@ class EngineWrapper:
             li.resign(game.id)
         else:
             li.make_move(game.id, best_move)
+        return best_move
 
     def add_go_commands(self, time_limit: chess.engine.Limit) -> chess.engine.Limit:
         """Add extra commands to send to the engine. For example, to search for 1000 nodes or up to depth 10."""

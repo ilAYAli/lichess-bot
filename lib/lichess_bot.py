@@ -872,16 +872,18 @@ def play_game(li: lichess.Lichess,
                             setup_timer = Timer()
                             print_move_number(board)
                             move_attempted = True
-                            engine.play_move(board,
-                                             game,
-                                             li,
-                                             setup_timer,
-                                             move_overhead,
-                                             can_ponder,
-                                             is_correspondence,
-                                             correspondence_move_time,
-                                             engine_cfg,
-                                             fake_think_time(config, board, game))
+                            move_result = engine.play_move(board,
+                                                            game,
+                                                            li,
+                                                            setup_timer,
+                                                            move_overhead,
+                                                            can_ponder,
+                                                            is_correspondence,
+                                                            correspondence_move_time,
+                                                            engine_cfg,
+                                                            fake_think_time(config, board, game))
+                            addon_hook("move_evaluated", game=game, board=board, result=move_result,
+                                       conversation=conversation)
                             time.sleep(to_seconds(delay))
                         elif is_game_over(game):
                             tell_user_game_result(game, board)
