@@ -18,7 +18,6 @@ import copy
 import math
 import sys
 import yaml
-import traceback
 import itertools
 import glob
 import platform
@@ -125,11 +124,43 @@ def upgrade_account(li: lichess.Lichess) -> bool:
     return True
 
 
+CONTROL_STREAM_MAX_BACKOFF_SECONDS = 60.0
+CONTROL_STREAM_KEEPALIVE_SECONDS = 20.0
+
+
+def control_stream_rate_limit(exc: Exception, li: lichess.Lichess) -> float | None:
+    """Seconds until the event stream may be opened again, if lichess.org rate-limited it."""
+    if isinstance(exc, lichess.RateLimitedError):
+        return to_seconds(exc.timeout)
+    if isinstance(exc, HTTPError) and exc.response is not None and exc.response.status_code == 429:
+        time_left = getattr(li, "rate_limit_time_left", None)
+        return to_seconds(time_left(lichess.ENDPOINTS["stream_event"])) if time_left else 60.0
+    return None
+
+
+def wait_to_reconnect(control_queue: CONTROL_QUEUE_TYPE, delay: float, keep_alive: bool) -> None:
+    """
+    Sleep before reopening the event stream, staying responsive to termination.
+
+    With keep_alive, feed the silence watchdog while we deliberately wait out a rate limit:
+    restarting lichess-bot would only reopen the stream early and extend the limit.
+    """
+    deadline = time.monotonic() + delay
+    next_ping = time.monotonic() + CONTROL_STREAM_KEEPALIVE_SECONDS
+    while not stop.terminated and (left := deadline - time.monotonic()) > 0:
+        time.sleep(min(left, 1.0))
+        if keep_alive and time.monotonic() >= next_ping:
+            control_queue.put_nowait({"type": "ping"})
+            next_ping += CONTROL_STREAM_KEEPALIVE_SECONDS
+
+
 def watch_control_stream(control_queue: CONTROL_QUEUE_TYPE, li: lichess.Lichess) -> None:
     """Put the events in a queue."""
+    failures = 0
     while not stop.terminated:
         try:
             with li.get_event_stream() as response:
+                failures = 0
                 lines = response.iter_lines()
                 for line in lines:
                     if line:
@@ -137,9 +168,18 @@ def watch_control_stream(control_queue: CONTROL_QUEUE_TYPE, li: lichess.Lichess)
                         control_queue.put_nowait(event)
                     else:
                         control_queue.put_nowait({"type": "ping"})
-        except Exception:
-            logger.warning(f"Control stream error, reconnecting:\n{traceback.format_exc()}")
-            time.sleep(1)
+        except Exception as exc:
+            rate_limit = control_stream_rate_limit(exc, li)
+            if rate_limit is not None:
+                delay = max(1.0, rate_limit)
+                logger.warning(f"lichess.org is rate-limiting the event stream; reconnecting in {delay:.0f}s.")
+                wait_to_reconnect(control_queue, delay, keep_alive=True)
+                continue
+            failures += 1
+            delay = min(CONTROL_STREAM_MAX_BACKOFF_SECONDS, 2.0 ** (failures - 1))
+            logger.warning(f"Event stream error ({type(exc).__name__}: {exc}); reconnecting in {delay:.0f}s.")
+            logger.debug("Event stream error traceback", exc_info=True)
+            wait_to_reconnect(control_queue, delay, keep_alive=False)
 
     control_queue.put_nowait({"type": "terminated"})
 
