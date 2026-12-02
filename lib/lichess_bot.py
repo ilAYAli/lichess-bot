@@ -8,8 +8,10 @@ import json
 import logging
 import logging.handlers
 import multiprocessing
+import multiprocessing.managers
 import signal
 import time
+import threading
 import datetime
 import backoff
 import os
@@ -111,6 +113,30 @@ def signal_handler(signal: int, frame: FrameType | None) -> None:  # noqa: ARG00
 
 signal.signal(signal.SIGINT, signal_handler)
 
+PARENT_WATCH_SECONDS = 1.0
+
+
+def exit_with_parent() -> None:
+    """
+    Terminate this helper process soon after the process that started it goes away.
+
+    Helpers are started with the spawn method, so they outlive a parent that dies hard
+    (SIGKILL, a crash, a closed terminal). An orphaned control stream once kept the bot's
+    event stream open on lichess.org next to a fresh instance's. Call at the start of every
+    helper process, or pass as a Pool/Manager initializer.
+    """
+    parent_pid = os.getppid()
+
+    def watch() -> None:
+        while True:
+            time.sleep(PARENT_WATCH_SECONDS)
+            if os.getppid() != parent_pid:  # Re-parented: the parent is gone.
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+                os._exit(1)
+
+    threading.Thread(target=watch, name="exit-with-parent", daemon=True).start()
+
 
 def upgrade_account(li: lichess.Lichess) -> bool:
     """Upgrade the account to a BOT account."""
@@ -156,6 +182,7 @@ def wait_to_reconnect(control_queue: CONTROL_QUEUE_TYPE, delay: float, keep_aliv
 
 def watch_control_stream(control_queue: CONTROL_QUEUE_TYPE, li: lichess.Lichess) -> None:
     """Put the events in a queue."""
+    exit_with_parent()
     failures = 0
     while not stop.terminated:
         try:
@@ -191,6 +218,7 @@ def do_correspondence_ping(control_queue: CONTROL_QUEUE_TYPE, period: datetime.t
     :param control_queue: Queue to put events in.
     :param period: How many seconds to wait before sending a correspondence ping.
     """
+    exit_with_parent()
     while not stop.terminated:
         time.sleep(to_seconds(period))
         control_queue.put_nowait({"type": "correspondence_ping"})
@@ -201,6 +229,7 @@ def write_pgn_records(pgn_queue: PGN_QUEUE_TYPE,
                       username: str,
                       logging_queue: LOGGING_QUEUE_TYPE | None = None) -> None:
     """Write PGN records to files as games finish."""
+    exit_with_parent()
     if logging_queue is not None:
         thread_logging_configurer(logging_queue)
     while True:
@@ -278,6 +307,7 @@ def logging_listener_proc(queue: LOGGING_QUEUE_TYPE, level: int, log_filename: s
     This allows the logs from inside a thread to be printed.
     They are added to the queue, so they are printed outside the thread.
     """
+    exit_with_parent()
     logging_configurer(level, log_filename, disable_auto_logging)
     logger = logging.getLogger()
     while True:
@@ -323,7 +353,8 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
     :param direct_challenge: A username to challenge once after the event stream is connected.
     """
     logger.info(f"You're now connected to {config.url} and awaiting challenges.")
-    manager = multiprocessing.Manager()
+    manager = multiprocessing.managers.SyncManager()
+    manager.start(exit_with_parent)
     challenge_queue: MULTIPROCESSING_LIST_TYPE = manager.list()
     control_queue: CONTROL_QUEUE_TYPE = manager.Queue()
     control_stream = multiprocessing.Process(target=watch_control_stream, args=(control_queue, li))
@@ -452,7 +483,7 @@ def lichess_bot_main(li: lichess.Lichess,
         logger.info("When quitting, lichess-bot will first wait for all running games to finish.")
         logger.info("Press Ctrl-C twice to quit immediately.")
 
-    with multiprocessing.pool.Pool(max_games + 1) as pool:
+    with multiprocessing.pool.Pool(max_games + 1, initializer=exit_with_parent) as pool:
         while not (stop.terminated or stop.restart or (one_game_stopping and not active_games)):
             event = next_event(control_queue)
             if not event:
