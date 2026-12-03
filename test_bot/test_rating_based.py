@@ -70,3 +70,36 @@ def test_weighted_random_respects_min_weight(tmp_path: Path) -> None:
     moves = {get_book_move(board, game_with(None, None), cfg).move for _ in range(50)}
 
     assert moves == {heavy}
+
+
+def write_book(path: Path, board: chess.Board, entries: list[tuple[chess.Move, int]]) -> None:
+    """Write a polyglot book with entries for one position."""
+    key = chess.polyglot.zobrist_hash(board)
+    with open(path, "wb") as f:
+        for move, weight in sorted(entries, key=lambda e: e[0].to_square):
+            raw = move.to_square | (move.from_square << 6)
+            f.write(key.to_bytes(8, "big") + raw.to_bytes(2, "big") + weight.to_bytes(2, "big") + bytes(4))
+
+
+def test_book_move_filter_narrows_candidates(tmp_path: Path, monkeypatch) -> None:
+    """Add-ons may narrow the book's candidates; best_move then picks the heaviest remaining move."""
+    from lib import engine_wrapper
+
+    board = chess.Board()
+    e4, d4 = chess.Move.from_uci("e2e4"), chess.Move.from_uci("d2d4")
+    book = tmp_path / "book.bin"
+    write_book(book, board, [(e4, 100), (d4, 50)])
+    cfg = Configuration({"enabled": True, "max_depth": 8, "selection": "best_move", "min_weight": 1,
+                         "normalization": "none", "book": {"standard": [str(book)]}})
+    calls = []
+
+    def dispatch_filter(hook_name, moves, *, board, game, book_moves):
+        calls.append((hook_name, moves, book_moves(board)))
+        return [d4]
+
+    monkeypatch.setattr(engine_wrapper, "launcher_addons", None)
+    assert get_book_move(board, game_with(None, None), cfg).move == e4
+
+    monkeypatch.setattr(engine_wrapper, "launcher_addons", Mock(dispatch_filter=dispatch_filter))
+    assert get_book_move(board, game_with(None, None), cfg).move == d4
+    assert calls == [("book_move_filter", [d4, e4], [d4, e4])]

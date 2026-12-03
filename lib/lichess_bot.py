@@ -881,6 +881,7 @@ def play_game(li: lichess.Lichess,
             conversation = Conversation(game, engine, li, __version__, challenge_queue)
 
             logger.info(f"+++ {game}")
+            addon_hook("game_started", game=game)
 
             is_correspondence = game.speed == "correspondence"
             correspondence_cfg = config.correspondence

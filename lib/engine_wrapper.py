@@ -22,6 +22,12 @@ from lib.lichess_types import (ReadableType, ChessDBMoveType, LichessEGTBMoveTyp
                        COMMANDS_TYPE, MOVE, InfoStrDict, InfoDictKeys, InfoDictValue, GO_COMMANDS_TYPE, EGTPATH_TYPE,
                        ENGINE_INPUT_ARGS_TYPE, ENGINE_INPUT_KWARGS_TYPE)
 from extra_game_handlers import game_specific_options
+
+try:
+    # Launcher add-ons; bot.py puts them on PYTHONPATH.
+    import addons as launcher_addons
+except ImportError:
+    launcher_addons = None
 from operator import itemgetter
 from typing import Any, Literal, Self, cast
 from types import TracebackType
@@ -915,15 +921,16 @@ def check_for_draw_offer(game: model.Game) -> bool:
     return bool(game.state.get(f"{game.opponent_color[0]}draw"))
 
 
-def get_book_move(board: chess.Board, game: model.Game,
-                  polyglot_cfg: Configuration) -> chess.engine.PlayResult:
-    """Get a move from an opening book."""
-    no_book_move = chess.engine.PlayResult(None, None)
-    polyglot_cfg = polyglot_config_for_game(polyglot_cfg, game)
-    use_book = polyglot_cfg.enabled
+def book_entries(board: chess.Board, polyglot_cfg: Configuration) -> list[tuple[chess.Move, int]]:
+    """
+    Get the candidate moves and weights for a position from the first opening book that has any.
+
+    :param polyglot_cfg: The book options, already adjusted for the game (see `polyglot_config_for_game`).
+    :return: The moves of at least `min_weight`, in book order; empty when out of book.
+    """
     max_game_length = polyglot_cfg.max_depth * 2 - 1
-    if not use_book or len(board.move_stack) > max_game_length:
-        return no_book_move
+    if not polyglot_cfg.enabled or len(board.move_stack) > max_game_length:
+        return []
 
     if board.chess960:
         variant = "chess960"
@@ -931,38 +938,52 @@ def get_book_move(board: chess.Board, game: model.Game,
         variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)
 
     change_value_to_list(polyglot_cfg.config, "book", key=variant)
-    books = polyglot_cfg.book.lookup(variant)
-
-    for book in books:
+    for book in polyglot_cfg.book.lookup(variant):
         with chess.polyglot.open_reader(book) as reader:
-            try:
-                selection = polyglot_cfg.selection
-                min_weight = polyglot_cfg.min_weight
-                normalization = polyglot_cfg.normalization
-                weights = [entry.weight for entry in reader.find_all(board)]
-                scalar = (sum(weights) if normalization == "sum" and weights else
-                          max(weights) if normalization == "max" and weights else 100)
-                min_weight = min_weight * scalar / 100
+            entries = list(reader.find_all(board))
+        weights = [entry.weight for entry in entries]
+        normalization = polyglot_cfg.normalization
+        scalar = (sum(weights) if normalization == "sum" and weights else
+                  max(weights) if normalization == "max" and weights else 100)
+        min_weight = polyglot_cfg.min_weight * scalar / 100
+        candidates = [(entry.move, entry.weight) for entry in entries if entry.weight >= min_weight]
+        if candidates:
+            return candidates
+    return []
 
-                match selection:
-                    case "weighted_random":
-                        entries = [entry for entry in reader.find_all(board) if entry.weight >= min_weight]
-                        if not entries:
-                            raise IndexError
-                        move = random.choices(entries, weights=[entry.weight for entry in entries])[0].move
-                    case "uniform_random":
-                        move = reader.choice(board, minimum_weight=min_weight).move
-                    case "best_move":
-                        move = reader.find(board, minimum_weight=min_weight).move
-            except IndexError:
-                # python-chess raises "IndexError" if no entries found.
-                move = None
 
-        if move is not None:
-            logger.info(f"Got move {move} from book {book} for game {game.id}")
-            return chess.engine.PlayResult(move, None, {"string": "lichess-bot-source:Opening Book"})
+def filter_book_moves(board: chess.Board, game: model.Game, candidates: list[tuple[chess.Move, int]],
+                      polyglot_cfg: Configuration) -> list[tuple[chess.Move, int]]:
+    """Let launcher add-ons (e.g. opening history) narrow the book's candidate moves; errors keep them all."""
+    if launcher_addons is None or len(candidates) < 2:
+        return candidates
+    moves = [move for move, _ in candidates]
 
-    return no_book_move
+    def book_moves(position: chess.Board) -> list[chess.Move]:
+        return [move for move, _ in book_entries(position, polyglot_cfg)]
+
+    allowed = launcher_addons.dispatch_filter("book_move_filter", moves, board=board, game=game, book_moves=book_moves)
+    return [entry for entry in candidates if entry[0] in allowed] or candidates
+
+
+def get_book_move(board: chess.Board, game: model.Game,
+                  polyglot_cfg: Configuration) -> chess.engine.PlayResult:
+    """Get a move from an opening book."""
+    polyglot_cfg = polyglot_config_for_game(polyglot_cfg, game)
+    candidates = filter_book_moves(board, game, book_entries(board, polyglot_cfg), polyglot_cfg)
+    if not candidates:
+        return chess.engine.PlayResult(None, None)
+
+    match polyglot_cfg.selection:
+        case "weighted_random":
+            move = random.choices([move for move, _ in candidates], weights=[weight for _, weight in candidates])[0]
+        case "uniform_random":
+            move = random.choice(candidates)[0]
+        case _:  # best_move: the first entry with the highest weight, as `MemoryMappedReader.find` picks.
+            move = max(candidates, key=itemgetter(1))[0]
+
+    logger.info(f"Got move {move} from book for game {game.id}")
+    return chess.engine.PlayResult(move, None, {"string": "lichess-bot-source:Opening Book"})
 
 
 def get_online_move(li: lichess.Lichess, board: chess.Board, game: model.Game, online_moves_cfg: Configuration,
