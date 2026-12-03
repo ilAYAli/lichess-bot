@@ -34,7 +34,10 @@ from lib.lichess_types import (UserProfileType, EventType, GameType, GameEventTy
                                CORRESPONDENCE_QUEUE_TYPE, LOGGING_QUEUE_TYPE, PGN_QUEUE_TYPE, ActiveGames)
 from requests.exceptions import (ChunkedEncodingError, ConnectionError as RequestsConnectionError, HTTPError, ReadTimeout,
                                  RequestException)
+from rich import box
 from rich.logging import RichHandler
+from rich.panel import Panel
+from rich.text import Text
 from collections import defaultdict
 from collections.abc import Generator, Iterator, MutableSequence
 from http.client import RemoteDisconnected
@@ -101,18 +104,36 @@ def disable_restart() -> None:
     stop.restart = False
 
 
+def signal_name(signum: int) -> str:
+    """The signal's name, such as SIGINT."""
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return str(signum)
+
+
 def signal_handler(signal: int, frame: FrameType | None) -> None:  # noqa: ARG001
     """Terminate lichess-bot."""
     if not stop.terminated:
-        logger.debug("Received SIGINT. Terminating client.")
+        logger.debug(f"Received {signal_name(signal)}. Terminating client.")
         stop.terminated = True
     elif not stop.force_quit:
         # Log only once: a held Ctrl-C repeats, and logging from a handler that interrupted a log write fails.
-        logger.debug("Received second SIGINT. Quitting now.")
+        logger.debug(f"Received second {signal_name(signal)}. Quitting now.")
         stop.force_quit = True
 
 
+def restart_signal_handler(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
+    """Pass a restart request (SIGUSR2) on to the bot.py launcher, which restarts lichess-bot after the game."""
+    if os.environ.get("LICHESS_BOT_ID"):  # Set by bot.py for the lichess-bot it launches.
+        os.kill(os.getppid(), signal.SIGUSR2)
+
+
+# SIGUSR1 stops after the current game like Ctrl-C, and SIGUSR2 asks bot.py to restart, whichever process gets
+# them: unhandled, either signal would kill lichess-bot at once, losing the game in progress on time.
 signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGUSR1, signal_handler)
+signal.signal(signal.SIGUSR2, restart_signal_handler)
 
 PARENT_WATCH_SECONDS = 1.0
 
@@ -249,6 +270,35 @@ def write_pgn_records(pgn_queue: PGN_QUEUE_TYPE,
             pgn_queue.task_done()
 
 
+class PanelRichHandler(RichHandler):
+    """
+    A console handler that draws records logged with ``extra={"panel": {...}}`` as a full-width panel.
+
+    The panel is plain data, so it survives the logging queue from the game processes:
+    ``lines`` (list of str), and optionally ``title``, ``border_style`` and ``spans``
+    ((start, end, style) offsets into the newline-joined lines). File handlers log the message as usual.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Draw a panel record, or log the record normally."""
+        panel = getattr(record, "panel", None)
+        if not isinstance(panel, dict):
+            super().emit(record)
+            return
+        try:
+            text = Text("\n".join(panel["lines"]))
+            for start, end, style in panel.get("spans", ()):
+                text.stylize(style, start, end)
+            title = panel.get("title")
+            self.console.print()
+            self.console.print(Panel(text, title=Text(title, style="bold reverse") if title else None,
+                                     title_align="left", border_style=panel.get("border_style", "bold cyan"),
+                                     box=box.HEAVY, padding=(0, 2)))
+            self.console.print()
+        except Exception:
+            self.handleError(record)
+
+
 def logging_configurer(level: int, filename: str | None, disable_auto_logs: bool) -> None:
     """
     Configure the logger.
@@ -264,7 +314,7 @@ def logging_configurer(level: int, filename: str | None, disable_auto_logs: bool
             formatted = super().format(record)
             return formatted.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
-    console_handler = RichHandler()
+    console_handler = PanelRichHandler()
     console_formatter = UnicodeSafeFormatter("%(message)s")
     console_handler.setFormatter(console_formatter)
     console_handler.setLevel(level)
