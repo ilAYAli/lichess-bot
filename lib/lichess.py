@@ -44,6 +44,10 @@ logger = logging.getLogger(__name__)
 
 MAX_CHAT_MESSAGE_LEN = 140  # The maximum characters in a chat message.
 STREAM_TIMEOUT_SECONDS = 120
+# lichess.org sends a keep-alive newline on game streams about every 7 seconds, so a longer silence is a dead
+# connection (e.g. after a Wi-Fi drop). Notice it quickly, since our clock keeps running while we wait (1+0!),
+# but stay clear of the keep-alive interval: false reconnects back off up to 30 seconds.
+GAME_STREAM_TIMEOUT_SECONDS = 10
 
 
 class MissingTokenInfoError(RuntimeError):
@@ -445,7 +449,7 @@ class Lichess:
 
     def get_game_stream(self, game_id: str) -> requests.models.Response:
         """Get  stream of the in-game events (e.g. moves by the opponent)."""
-        return self.api_get("stream", game_id, stream=True, timeout=STREAM_TIMEOUT_SECONDS)
+        return self.api_get("stream", game_id, stream=True, timeout=GAME_STREAM_TIMEOUT_SECONDS)
 
     def accept_challenge(self, challenge_id: str) -> None:
         """Accept a challenge."""

@@ -106,7 +106,8 @@ def signal_handler(signal: int, frame: FrameType | None) -> None:  # noqa: ARG00
     if not stop.terminated:
         logger.debug("Received SIGINT. Terminating client.")
         stop.terminated = True
-    else:
+    elif not stop.force_quit:
+        # Log only once: a held Ctrl-C repeats, and logging from a handler that interrupted a log write fails.
         logger.debug("Received second SIGINT. Quitting now.")
         stop.force_quit = True
 
